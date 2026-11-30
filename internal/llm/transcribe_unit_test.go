@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -272,5 +273,99 @@ func TestTranscribe_AnUnservedModelOnTheChatEndpointNamesTheSettingsThatMoveSpee
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not name %s: %s", want, err.Error())
 		}
+	}
+}
+
+// Token Plan's speech model is not on /chat/completions. Measured 2026-11-30:
+// that route answers 400 {}, and the transcript comes from the generation API
+// on the same host. The compatible-mode prefix on the base URL is where
+// /models lives; the speech call must not keep it.
+func TestTranscribe_TokenPlanASRUsesTheGenerationAPI(t *testing.T) {
+	var gotPath, gotAuth, gotFormat, gotData string
+	var roles []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		var body struct {
+			Model string `json:"model"`
+			Input struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content []struct {
+						InputAudio struct {
+							Data string `json:"data"`
+						} `json:"input_audio"`
+					} `json:"content"`
+				} `json:"messages"`
+			} `json:"input"`
+			Parameters struct {
+				Format string `json:"format"`
+			} `json:"parameters"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("request body: %v", err)
+			return
+		}
+		gotFormat = body.Parameters.Format
+		for _, m := range body.Input.Messages {
+			roles = append(roles, m.Role)
+			if len(m.Content) > 0 {
+				gotData = m.Content[0].InputAudio.Data
+			}
+		}
+		if body.Model != "qwen-audio-3.0-asr-flash" {
+			t.Errorf("model %q", body.Model)
+		}
+		_, _ = w.Write([]byte(`{"output":{"text":"two point five"},"usage":{"duration":1.2}}`))
+	}))
+	defer srv.Close()
+
+	c := NewOpenAICompatible(config.LLMConfig{
+		BaseURL: srv.URL + "/compatible-mode/v1", APIKey: "sk-sp-test",
+		Transcriber:    "qwen-audio-3.0-asr-flash",
+		RequestTimeout: 10 * time.Second,
+	}, logx.Discard(), clock.System{})
+
+	got, err := c.Transcribe(context.Background(), []byte{1, 2, 3}, "audio/webm;codecs=opus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != "two point five" || got.Unanswered {
+		t.Fatalf("transcript %+v", got)
+	}
+	if gotPath != "/api/v1/services/aigc/multimodal-generation/generation" {
+		t.Errorf("path %q, want the generation API; /chat/completions answers 400 {} for this model", gotPath)
+	}
+	if gotAuth != "Bearer sk-sp-test" {
+		t.Errorf("authorization %q", gotAuth)
+	}
+	if gotFormat != "webm" {
+		t.Errorf("format %q, want webm — parameters.format is required and a codec parameter is not a format", gotFormat)
+	}
+	if !strings.HasPrefix(gotData, "data:audio/webm;base64,") || strings.Contains(gotData, "codecs") {
+		t.Errorf("data URI %q", gotData)
+	}
+	if len(roles) != 1 || roles[0] != "user" {
+		t.Errorf("roles %v: a system message on this model rewrites 'two point five' as '2.5'", roles)
+	}
+}
+
+func TestTranscribe_TokenPlanASREmptyTranscriptIsSilence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"output":{"text":"  "}}`))
+	}))
+	defer srv.Close()
+
+	c := NewOpenAICompatible(config.LLMConfig{
+		BaseURL: srv.URL, APIKey: "sk-sp-test",
+		Transcriber:    "qwen-audio-3.0-asr-flash",
+		RequestTimeout: 10 * time.Second,
+	}, logx.Discard(), clock.System{})
+	got, err := c.Transcribe(context.Background(), []byte{1, 2, 3}, "audio/ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Unanswered || got.Text != "" {
+		t.Fatalf("an empty generation transcript is silence, got %+v", got)
 	}
 }

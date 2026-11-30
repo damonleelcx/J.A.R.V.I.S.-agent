@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/damonleelcx/J.A.R.V.I.S.-agent/internal/platform/errs"
@@ -20,6 +21,11 @@ import (
 // exposes does not implement that route — it returns 404 — and transcription is
 // reached through the ordinary chat endpoint with an `input_audio` content part.
 // Measured, not assumed: `docs/spikes/2026-09-03-webrtc-sfu/`.
+//
+// One model does not take that path. Token Plan lists qwen-audio-3.0-asr-flash
+// and answers chat/completions for it with HTTP 400 and an empty object;
+// qwen3-asr-flash is 404 there. The transcript comes back from the DashScope
+// generation API on the same host. See transcribeGeneration.
 //
 // # The system context is a CORRECTNESS requirement, not a tuning parameter
 //
@@ -105,21 +111,31 @@ func (c *OpenAICompatible) Transcribe(ctx context.Context, audio []byte, mimeTyp
 			WithDetail("no transcription model is configured; set FORGE_LLM_TRANSCRIBER_MODEL")
 	}
 
-	body, err := json.Marshal(map[string]any{
-		"model": model,
-		"messages": []any{
-			map[string]any{"role": "system",
-				"content": []any{map[string]any{"type": "text", "text": asrContext}}},
-			map[string]any{"role": "user",
-				"content": []any{map[string]any{
-					"type": "input_audio",
-					"input_audio": map[string]any{
-						"data": "data:" + mimeType + ";base64," +
-							base64.StdEncoding.EncodeToString(audio),
-					},
-				}}},
-		},
-	})
+	endpoint := c.transcriberURL + "/chat/completions"
+	var body []byte
+	var err error
+	if tokenPlanASR(model) {
+		// This model is not on /chat/completions. The generation API is on the
+		// same host, and it is the call that returns a transcript.
+		endpoint = c.generationEndpoint()
+		body, err = generationBody(model, audio, mimeType)
+	} else {
+		body, err = json.Marshal(map[string]any{
+			"model": model,
+			"messages": []any{
+				map[string]any{"role": "system",
+					"content": []any{map[string]any{"type": "text", "text": asrContext}}},
+				map[string]any{"role": "user",
+					"content": []any{map[string]any{
+						"type": "input_audio",
+						"input_audio": map[string]any{
+							"data": "data:" + mimeType + ";base64," +
+								base64.StdEncoding.EncodeToString(audio),
+						},
+					}}},
+			},
+		})
+	}
 	if err != nil {
 		return nil, errs.Wrap(op, errs.CodeSerializationFail, err)
 	}
@@ -140,7 +156,7 @@ func (c *OpenAICompatible) Transcribe(ctx context.Context, audio []byte, mimeTyp
 	defer cancelBound()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.transcriberURL+"/chat/completions", bytes.NewReader(body))
+		endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, errs.Wrap(op, errs.CodeInternal, err)
 	}
@@ -163,6 +179,10 @@ func (c *OpenAICompatible) Transcribe(ctx context.Context, audio []byte, mimeTyp
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Output *struct {
+			Text string `json:"text"`
+		} `json:"output"`
+		Text  *string `json:"text"`
 		Usage struct {
 			PromptTokensDetails struct {
 				AudioTokens int64 `json:"audio_tokens"`
@@ -222,8 +242,9 @@ func (c *OpenAICompatible) Transcribe(ctx context.Context, audio []byte, mimeTyp
 		return nil, up.annotate(errs.Wrap(op, errs.CodeExternalUnavailable, up).
 			WithDetail("the transcription provider refused: %s", up.Sentence()))
 	}
-	if len(parsed.Choices) == 0 {
-		// HTTP 200 with no choices is the shape a silently-changed wire format
+	text, heard := transcriptText(parsed)
+	if !heard {
+		// HTTP 200 with no transcript is the shape a silently-changed wire format
 		// takes. Warned rather than returned as empty, because "everybody has
 		// stopped talking" and "the response no longer parses" must not look the
 		// same in the transcript.
@@ -234,12 +255,135 @@ func (c *OpenAICompatible) Transcribe(ctx context.Context, audio []byte, mimeTyp
 		return &Transcript{Model: model, Unanswered: true}, nil
 	}
 
-	text := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	return &Transcript{
-		Text:        text,
+		Text:        strings.TrimSpace(text),
 		Model:       model,
 		AudioTokens: parsed.Usage.PromptTokensDetails.AudioTokens,
 	}, nil
+}
+
+// tokenPlanASR is the speech model a Token Plan key can actually call.
+//
+// Measured 2026-11-30 with that key against token-plan.cn-beijing.maas.aliyuncs.com:
+// GET /compatible-mode/v1/models lists qwen-audio-3.0-asr-flash (and not
+// qwen3-asr-flash). POST /compatible-mode/v1/chat/completions returns 400 {}
+// for it. POST /api/v1/services/aigc/multimodal-generation/generation returns
+// the transcript for Ogg, WebM and MP4, which is what browsers record.
+// DashScope's compatible-mode host rejects the Token Plan key with 401, so
+// pointing FORGE_LLM_TRANSCRIBER_BASE_URL at it does not help.
+func tokenPlanASR(model string) bool {
+	return model == "qwen-audio-3.0-asr-flash"
+}
+
+// generationEndpoint is the DashScope speech API on the transcriber's host.
+//
+// The configured base URL stays the compatible-mode root, because that is
+// where GET /models lives and where the "is this model served" check looks.
+// The speech call is a different path on the same host.
+func (c *OpenAICompatible) generationEndpoint() string {
+	u, err := url.Parse(c.transcriberURL)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(c.transcriberURL, "/") +
+			"/api/v1/services/aigc/multimodal-generation/generation"
+	}
+	u.Path = "/api/v1/services/aigc/multimodal-generation/generation"
+	u.RawQuery, u.Fragment = "", ""
+	return u.String()
+}
+
+// generationBody is the Token Plan speech request.
+//
+// No system message. On qwen3-asr the context below is what stops "two point
+// five" becoming "two five". On this model the same text does the opposite:
+// measured on the engineering fixture, with no system message the transcript
+// is "two point five" and "zero point one"; with asrContext it is "2.5" and
+// "0.1". parameters.format is required. The data URI uses the container, not
+// a codec parameter — "audio/webm;codecs=opus" is not a data-URI media type.
+func generationBody(model string, audio []byte, mimeType string) ([]byte, error) {
+	mimeType = bareAudioMIME(mimeType)
+	return json.Marshal(map[string]any{
+		"model": model,
+		"input": map[string]any{
+			"messages": []any{
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "input_audio", "input_audio": map[string]any{
+						"data": "data:" + mimeType + ";base64," +
+							base64.StdEncoding.EncodeToString(audio),
+					}},
+				}},
+			},
+		},
+		"parameters": map[string]any{"format": audioFormat(mimeType)},
+	})
+}
+
+func bareAudioMIME(mimeType string) string {
+	mt := mimeType
+	if i := strings.Index(mt, ";"); i >= 0 {
+		mt = mt[:i]
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if mt == "" {
+		return "audio/wav"
+	}
+	return mt
+}
+
+// audioFormat is parameters.format for the generation API. mp3 is the name
+// that API uses for audio/mpeg; the others are the subtype, and each of ogg,
+// webm and mp4 was transcribed from the committed fixtures.
+func audioFormat(mimeType string) string {
+	switch bareAudioMIME(mimeType) {
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return "wav"
+	default:
+		_, sub, ok := strings.Cut(bareAudioMIME(mimeType), "/")
+		if ok && sub != "" {
+			return sub
+		}
+		return "wav"
+	}
+}
+
+// transcriptText is the words in either wire format.
+//
+// Chat completions put them in choices[0].message.content. The generation API
+// puts them in output.text (and again at the top level). An empty string is a
+// transcript of silence. A body with neither field answered without
+// transcribing — the 200 {"status_message":"Success."} this provider returns
+// for a realtime model that was asked over REST.
+func transcriptText(parsed struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Output *struct {
+		Text string `json:"text"`
+	} `json:"output"`
+	Text  *string `json:"text"`
+	Usage struct {
+		PromptTokensDetails struct {
+			AudioTokens int64 `json:"audio_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	} `json:"error"`
+}) (string, bool) {
+	switch {
+	case parsed.Output != nil:
+		return parsed.Output.Text, true
+	case parsed.Text != nil:
+		return *parsed.Text, true
+	case len(parsed.Choices) > 0:
+		return parsed.Choices[0].Message.Content, true
+	default:
+		return "", false
+	}
 }
 
 // TranscriberModel reports which model transcribes, for logs and the timeline.

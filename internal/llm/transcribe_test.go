@@ -84,6 +84,52 @@ func transcriberForTest(t *testing.T) *llm.OpenAICompatible {
 	return llm.NewOpenAICompatible(cfg.LLM, logx.Discard(), clock.System{})
 }
 
+// Token Plan does not serve qwen3-asr-flash. Its speech model is
+// qwen-audio-3.0-asr-flash, on the generation API. A system message on that
+// call rewrites "two point five" as "2.5", so this is a separate fence from
+// the chat-completions one below: the same fixtures, the other wire.
+func TestTokenPlanTranscriptionPreservesSpokenDecimals(t *testing.T) {
+	key := os.Getenv("FORGE_LLM_TRANSCRIBER_API_KEY")
+	if key == "" {
+		t.Skip("FORGE_LLM_TRANSCRIBER_API_KEY is unset")
+	}
+	c := llm.NewOpenAICompatible(config.LLMConfig{
+		BaseURL:        "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+		APIKey:         key,
+		Transcriber:    "qwen-audio-3.0-asr-flash",
+		RequestTimeout: 60 * time.Second,
+	}, logx.Discard(), clock.System{})
+
+	for _, fx := range asrFixtures {
+		t.Run(fx.file, func(t *testing.T) {
+			audio, err := os.ReadFile(fx.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mime := "audio/ogg"
+			if strings.HasSuffix(fx.file, ".webm") {
+				mime = "audio/webm"
+			}
+			got, err := c.Transcribe(context.Background(), audio, mime)
+			if err != nil {
+				t.Fatalf("transcription failed: %v", err)
+			}
+			t.Logf("spoken:     %q", fx.spoken)
+			t.Logf("transcript: %q", got.Text)
+			if got.Text == "" || got.Unanswered {
+				t.Fatal("the transcript is empty; the fixture contains clear speech")
+			}
+			lower := strings.ToLower(got.Text)
+			for _, want := range fx.must {
+				if !strings.Contains(lower, want) {
+					t.Errorf("the spoken value %q did not survive.\n  spoken:   %q\n  returned: %q",
+						want, fx.spoken, got.Text)
+				}
+			}
+		})
+	}
+}
+
 // Spoken decimals must survive transcription.
 //
 // A 2.5 mm wall arriving in the transcript as "two five" is a wrong number that

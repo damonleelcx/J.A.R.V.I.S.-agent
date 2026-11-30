@@ -88,29 +88,29 @@ data:
   FORGE_LLM_PLANNER_MODEL: "qwen3.8-max"
 
   # Speech to text: the workbench microphone (POST /v1/transcribe) and room
-  # transcripts. The token-plan endpoint above serves no speech-to-text model
-  # (measured 2026-09-15: qwen3-asr-flash-2026-02-10 answers 404 there), so
-  # transcription goes to DashScope's standard Beijing compatible-mode endpoint,
-  # a pay-as-you-go key separate from the token plan.
+  # transcripts.
   #
-  # Measured 2026-09-17 with that key: /models lists qwen3-asr-flash-2026-02-10,
-  # and chat/completions with an input_audio part transcribed a WebM/Opus clip
-  # (what browsers record) and a WAV clip word for word.
+  # The key is a Token Plan key (sk-sp-, the local name QWEN_LLM_API_KEY_V2).
+  # Measured 2026-11-30 with that key:
+  #   dashscope.aliyuncs.com/compatible-mode                         401
+  #   this host, GET /models                                         lists qwen-audio-3.0-asr-flash
+  #   this host, qwen3-asr-flash and qwen3-asr-flash-2026-02-10      404 Model not exist
+  #   this host, chat/completions with qwen-audio-3.0-asr-flash      400 {}
+  #   this host, /api/v1/services/aigc/multimodal-generation/generation
+  #     with that model                                              transcript, for Ogg, WebM and MP4
   #
-  # ‼️ The key is FORGE_LLM_TRANSCRIBER_API_KEY in the `forge` Secret, from its
-  # own Secrets Manager entry forge/transcriber (11-externalsecret.yaml), never
-  # here: a ConfigMap is not a secret store. forged refuses to start with this
-  # base URL and no key, because it never sends the token plan's key to another
-  # host (and a Beijing key does not work in Singapore, nor a token-plan key here).
+  # So the base URL stays the compatible-mode root — that is where /models is,
+  # and where the microphone's "is it served" check looks — and the model is
+  # the one this key can call. FORGE posts that model to the generation API on
+  # this same host (internal/llm/transcribe.go). Same host as FORGE_LLM_BASE_URL,
+  # so FORGE_DATA_BOUNDARY already describes where the audio goes.
   #
-  # ‼️ /compatible-mode/v1, NOT /apps/anthropic: FORGE posts input_audio to
-  # {base}/chat/completions, which only the OpenAI-compatible surface serves.
-  FORGE_LLM_TRANSCRIBER_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-  #
-  # FORGE_LLM_TRANSCRIBER_MODEL keeps its default (qwen3-asr-flash-2026-02-10),
-  # which is not set in this file. FORGE_DATA_BOUNDARY describes the model
-  # endpoint's terms; a second endpoint hears recorded speech, and forged warns
-  # at startup so that is never implied.
+  # ‼️ The key is FORGE_LLM_TRANSCRIBER_API_KEY in the `forge` Secret, from
+  # forge/transcriber (11-externalsecret.yaml), never here. It must be the
+  # Token Plan key. A DashScope pay-as-you-go key is 401 on this host, and this
+  # key is 401 on dashscope.aliyuncs.com.
+  FORGE_LLM_TRANSCRIBER_BASE_URL: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+  FORGE_LLM_TRANSCRIBER_MODEL: "qwen-audio-3.0-asr-flash"
 
   # Vision reads images a person uploads AND the picture FORGE draws of its own
   # geometry to check it before a turn is emitted (agent/look.go). Unset, both of
